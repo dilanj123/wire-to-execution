@@ -25,3 +25,9 @@ Simulation and synthesis verified against the oracle, including a
 or board claim is made.
 
 AI-assisted development, like the original project.
+
+## Running the tests
+
+```bash
+cd tb/w1_top && make SIM=verilator
+```
