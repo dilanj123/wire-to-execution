@@ -17,7 +17,9 @@
 # sync manually); --timing-allow-fail so the route completes and reports
 # achieved Fmax honestly instead of aborting. Seed 1 only -- no seed
 # farming (plan cap: <=3 seeds, report all).
-# Router: router2. The default router1 was tried first (same seed/device/
+# Router: router2 with --tmg-ripup (nextpnr's experimental timing-driven
+# ripup; measured 37.01 -> 39.21 MHz on the same netlist/seed, see README).
+# The default router1 was tried first (same seed/device/
 # constraint): placement completed (pre-route estimate 29.02 MHz) but
 # routing stalled -- 152k iterations, 51,705/130,315 arcs remaining, no
 # log progress for ~8 min -- and was killed after ~31 min wall. router2
@@ -63,7 +65,7 @@ $(BUILD)/nextpnr.log: $(BUILD)/wire_w1_top_ooc.json timing.sdc Makefile
 	$(NEXTPNR) $(DEVICE) --package $(PACKAGE) --speed $(SPEED) \
 	  --json $(BUILD)/wire_w1_top_ooc.json \
 	  --freq $(FREQ) --sdc timing.sdc \
-	  --lpf-allow-unconstrained --seed $(SEED) --router $(ROUTER) \
+	  --lpf-allow-unconstrained --seed $(SEED) --router $(ROUTER) --tmg-ripup \
 	  --timing-allow-fail \
 	  --report $(BUILD)/report.json \
 	  --textcfg $(BUILD)/wire_w1_top_ooc.cfg \

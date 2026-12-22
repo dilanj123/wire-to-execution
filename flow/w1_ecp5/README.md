@@ -55,7 +55,9 @@ XOR tree to the resource count. It is not a functional top.
 - `--timing-allow-fail`: the route completes and reports achieved Fmax
   even if 50 MHz is missed. Seed 1; no seed farming (plan cap ≤3 seeds,
   report all).
-- `--router router2`: the default router1 was tried first (same seed,
+- `--router router2 --tmg-ripup`: timing-driven ripup in router2
+  (experimental in nextpnr; measured below). The default router1 was
+  tried first (same seed,
   device, constraint); placement completed but routing stalled at
   152k iterations with 51,705/130,315 arcs remaining and no log
   progress for ~8 minutes, and was killed after ~31 minutes wall.
@@ -113,3 +115,33 @@ device/seed/constraint/router; critical path moved to parser/control
 logic). Both were worse than 39.23 MHz and cost a cycle of latency, so
 neither was kept. Tests for both variants passed (w1_book, w1_top,
 w1_telemetry, Python model, 10k-event stress spot check).
+
+## 50 MHz attempts (2026-12-22, later same day)
+
+Same device/package/speed/constraint as above; seed 1 and router2 unless
+stated. A fresh synthesis of the unchanged RTL routed at **37.01 MHz**
+(COMB 30,402 / FF 9,998), below the 39.23 MHz recorded earlier from a
+different synthesis netlist (COMB 31,157) — treat single-route numbers
+as ±a few MHz of tool/placement noise, not exact design properties.
+Measured variants, all still short of 50 MHz:
+
+| Variant | Fmax |
+|---|---|
+| Baseline rerun, seed 1 / 2 / 3 | 37.01 / 33.77 / 36.82 MHz |
+| Baseline + `--tmg-ripup` (kept, in Makefile) | **39.21 MHz** |
+| + `--router2-alt-weights` | 39.18 MHz |
+| + 65 MHz constraint target | 38.92 MHz |
+| + placer timing-weight 30 / crit-exp 3 | 37.41 MHz |
+| Drop payload-register resets (rst/rearm fanout) | 36.86 MHz |
+| Valid bits in {generation,valid} RAM, deferred clear | 35.25 MHz (36.40 with ripup) |
+
+The valid-RAM variant removed ~992 FF and ~654 LUT4 in synthesis and
+passed w1_book 9/9, but routed worse (valid RAM landed in LUTRAM,
+RAMW 117 -> 277), so it was not kept. Yosys `-dff` retiming (ABC9)
+did not finish in >11 min and `-nodffe` cost +42% LUT4 in synthesis,
+so neither was routed. The BRAM row already feeds a registered output
+(`ram_rd_q`); registering it again was the reverted split above.
+Critical path with ripup is again book BRAM output -> S1 compare/delta
+-> `s1b_delta_q`. **50 MHz remains NOT met** (slack about -5.5 ns at
+39.21 MHz); no line-rate claim. Next lever would be a deeper book
+pipeline or floorplanning, not another tool flag.
