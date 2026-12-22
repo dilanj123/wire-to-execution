@@ -105,3 +105,11 @@ idle), unloaded latency 5 cycles ≈ 127 ns. These are ceilings derived
 from the routed clock, not measured sustained throughput, and not line
 rate. Full logs: `logs/m3-timing/` and `logs/wire-timing-split/` in
 the master-plan workspace.
+
+A further split was tried the same day and reverted: registering the
+BRAM row before the compare routed at 36.21 MHz, and registering the
+compare result before the delta evaluation routed at 37.47 MHz (same
+device/seed/constraint/router; critical path moved to parser/control
+logic). Both were worse than 39.23 MHz and cost a cycle of latency, so
+neither was kept. Tests for both variants passed (w1_book, w1_top,
+w1_telemetry, Python model, 10k-event stress spot check).
