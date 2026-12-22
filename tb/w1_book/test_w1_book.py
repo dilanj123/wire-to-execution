@@ -747,3 +747,157 @@ async def test_negative_control_checker_catches_corruption(dut):
             pass
         else:
             raise AssertionError(f"checker accepted corrupted {corrupted}")
+
+
+def count_mismatches(expected, got):
+    """Exact mismatch count + first mismatch, without dumping 100k rows."""
+    mismatches = abs(len(expected) - len(got))
+    first = None
+    for i, (exp, act) in enumerate(zip(expected, got)):
+        if exp != act:
+            mismatches += 1
+            if first is None:
+                first = (i, exp, act)
+    return mismatches, first
+
+
+@cocotb.test()
+async def test_stress_against_python_oracle(dut):
+    """Seeded long random stream vs oracle, opt-in via W1_STRESS_EVENTS.
+
+    Book/decision level (wire_w1_book_decision_top), events back-to-back.
+    Mostly-valid A/F/E/C/X/D/U over a 512-set x 2-way reference pool, so
+    capacity cannot fire by construction; ~0.1% deliberately unknown
+    references end an epoch in a checked error, then both sides rearm.
+    Mutation choice is biased to the previous reference (same-reference
+    RAW hazard). Every commit and decision is compared exactly.
+
+        W1_STRESS_EVENTS=100000 W1_STRESS_SEED=0x57EE55 make SIM=verilator
+    """
+    import os
+    import time
+
+    target = int(os.environ.get("W1_STRESS_EVENTS", "0"), 0)
+    if target <= 0:
+        dut._log.info("stress skipped (set W1_STRESS_EVENTS to run)")
+        return
+    seed = int(os.environ.get("W1_STRESS_SEED", "0x57EE55"), 0)
+    rng = random.Random(seed)
+    threshold, budget = 25, 10**9
+    pool = [s + k * 0x40200 for s in range(512) for k in range(2)]
+    assert all(order_set_index(r) == r % 512 for r in pool)
+    b = Bench(dut)
+    await b.start()
+    started = time.monotonic()
+    totals = dict(events=0, commits=0, decisions=0, errors=0,
+                  mismatches=0, epochs=0)
+    kinds = [0] * 6
+    seq = 0
+    while totals["events"] < target:
+        totals["epochs"] += 1
+        await b.reset(threshold=threshold, budget=budget,
+                      rearm=totals["epochs"] > 1)
+        book = OrderBook()
+        decision = DecisionModel(ModelConfig(
+            0, 9000, LOCATE, False, None, b"SESSION123", 1,
+            threshold, budget, True))
+        expected_commits, expected_decisions = [], []
+        events, epoch_error = [], None
+        live, live_set, prev_ref = [], set(), None
+        while totals["events"] + len(events) < target:
+            seq += 1
+            roll = rng.random()
+            if roll < 0.001 and len(live) < len(pool):
+                ref = rng.choice(pool)
+                while ref in live_set:
+                    ref = rng.choice(pool)
+                e = ev(EXEC, old=ref, qty=1, seq=seq, ts=seq * 7)
+            elif roll < 0.35 or not live:
+                ref = rng.choice(pool)
+                while ref in live_set:
+                    ref = rng.choice(pool)
+                e = ev(ADD, new=ref, qty=rng.randint(1, 30),
+                       price=rng.randint(1, 10**6),
+                       side=rng.choice((BUY, SELL)), seq=seq, ts=seq * 7,
+                       source=rng.choice((ord("A"), ord("F"))))
+            else:
+                ref = prev_ref if (prev_ref in live_set
+                                   and rng.random() < 0.3) \
+                    else rng.choice(live)
+                remaining = book.lookup(ref).remaining_quantity
+                kind = rng.choice((EXEC, EXEC_PRICE, CANCEL, DELETE, REPLACE))
+                if kind == REPLACE:
+                    target_ref = rng.choice(pool)
+                    while target_ref in live_set and target_ref != ref:
+                        target_ref = rng.choice(pool)
+                    e = ev(REPLACE, old=ref, new=target_ref,
+                           qty=rng.randint(1, 30),
+                           price=rng.randint(1, 10**6), seq=seq, ts=seq * 7)
+                elif kind == DELETE:
+                    e = ev(DELETE, old=ref, seq=seq, ts=seq * 7)
+                else:
+                    e = ev(kind, old=ref, qty=rng.randint(1, remaining),
+                           seq=seq, ts=seq * 7)
+            kinds[e["kind"]] += 1
+            result = decision.apply_and_evaluate(book, oracle_event(e))
+            events.append(e)
+            if not result.book_result.applied:
+                epoch_error = RTL_ERROR[result.book_result.error]
+                break
+            expected_commits.append(
+                (e["seq"], e["ts"], book.bid_total, book.ask_total))
+            if result.decision_event is not None:
+                d = result.decision_event
+                expected_decisions.append(
+                    (BUY if d.action.value == "BUY" else SELL,
+                     d.trigger_mold_sequence, d.itch_timestamp,
+                     d.signed_imbalance))
+            # Track live references for the next choice.
+            if e["kind"] == ADD:
+                live.append(e["new"]); live_set.add(e["new"])
+                prev_ref = e["new"]
+            elif e["kind"] == REPLACE:
+                live.remove(e["old"]); live_set.discard(e["old"])
+                live.append(e["new"]); live_set.add(e["new"])
+                prev_ref = e["new"]
+            elif book.lookup(e["old"]) is None:
+                live.remove(e["old"]); live_set.discard(e["old"])
+                prev_ref = None
+            else:
+                prev_ref = e["old"]
+        accepted, _ = await b.send_stream(events)
+        assert accepted == len(events), (totals["epochs"], accepted,
+                                         len(events))
+        if epoch_error is not None:
+            assert await b.wait_error() == epoch_error, totals["epochs"]
+            totals["errors"] += 1
+        await b.wait_drain(timeout=20000)
+        for name, expected, got in (
+                ("commits", expected_commits, b.commits),
+                ("decisions", expected_decisions, b.decisions)):
+            mismatches, first = count_mismatches(expected, got)
+            totals["mismatches"] += mismatches
+            assert mismatches == 0, (totals["epochs"], name, mismatches,
+                                     first)
+        assert b.totals() == (book.bid_total, book.ask_total)
+        assert int(dut.remaining_budget.value) == decision.current_budget
+        assert int(dut.decision_count.value) == decision.decision_count
+        assert signed49(dut.previous_imbalance.value) == \
+            decision.previous_imbalance
+        for ref in live[:4]:  # debug-port spot check of live state
+            entry = book.lookup(ref)
+            got = await b.query(ref)
+            assert got[:3] == (entry.price, entry.remaining_quantity,
+                               BUY if entry.side is Side.BUY else SELL)
+        totals["events"] += len(events)
+        totals["commits"] += len(expected_commits)
+        totals["decisions"] += len(expected_decisions)
+    elapsed = time.monotonic() - started
+    dut._log.info(
+        f"stress seed={seed:#x} epochs={totals['epochs']} "
+        f"events={totals['events']} commits={totals['commits']} "
+        f"decisions={totals['decisions']} errors={totals['errors']} "
+        f"mismatches={totals['mismatches']} "
+        f"kinds A/E/C/X/D/U={kinds} hazard_stall_cycles_last_epoch="
+        f"{b.hazard_stall_cycles} elapsed={elapsed:.1f}s")
+    assert totals["events"] >= target and totals["mismatches"] == 0
