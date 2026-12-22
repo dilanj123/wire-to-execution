@@ -80,18 +80,28 @@ TRELLIS_RAMW 117, IO 4. Yosys synth of the shell top: 28,529 LUT4 +
 FF + XOR tree over the bare top's 31,754 LUT4 / 7,956 FF unrouted;
 counting differs because carry/mux cells are itemised here).
 
-Worst path (32.56 ns; 11.87 logic / 20.69 routing): book BRAM
+Worst path was (32.56 ns; 11.87 logic / 20.69 routing): book BRAM
 `order_row_mem` output (clk-to-q 5.83 ns) → S1 compare/valid logic →
-48-bit aggregate-total add (`wire_w1_pipelined_book.sv` ~414–429) →
-`s2_row_q` FF. Failure is broad, not one path: ~3.9k endpoints with
-negative slack at 50 MHz (histogram estimate; TNS ≈ −12.7 µs by bin
-midpoints), so no single register/mux tweak credibly closes 39% —
-zero RTL fix iterations were spent, per the stop-and-report rule.
+48-bit aggregate-total add → `s2_row_q` FF.
 
-At 30.71 MHz the ceilings are: ingress 8 B/cycle ≈ 246 MB/s and book
-accept ≤1 event/cycle ≈ 30.7M events/s (hazard stalls reduce this;
+Stage split (same day, same device/seed/constraint/router): S1 now
+registers the compare result and signed aggregate delta; a new S1b
+stage does the 48-bit aggregate add, range check and row-image build
+in parallel, at a cost of one extra cycle of book latency.
+**Achieved Fmax 39.23 MHz — 50 MHz still NOT met** (slack −5.49 ns;
+pre-route estimate 29.82 MHz). Utilisation incl. shell:
+TRELLIS_COMB 31,157/83,640 (37%), TRELLIS_FF 9,998 (12%), DP16KD 8/208,
+TRELLIS_RAMW 117, IO 4; Yosys 26,977 LUT4. Worst path (25.49 ns;
+9.37 logic / 16.12 routing): book BRAM `order_row_mem` output → S1
+compare/delta logic → `s1b_delta_q` FF. An intermediate split that
+registered the row image in S1 routed at 31.16 MHz with more LUTs
+(31,013) and was superseded. Tests after the split: w1_book 8/8,
+w1_top 5/5, w1_telemetry 4/4, Python model 71/71.
+
+At 39.23 MHz the ceilings are: ingress 8 B/cycle ≈ 314 MB/s and book
+accept ≤1 event/cycle ≈ 39.2M events/s (hazard stalls reduce this;
 sustained back-to-back throughput is unproven — tests use inter-frame
-idle), unloaded latency 4 cycles ≈ 130 ns. These are ceilings derived
+idle), unloaded latency 5 cycles ≈ 127 ns. These are ceilings derived
 from the routed clock, not measured sustained throughput, and not line
-rate. Full logs: `logs/m3-timing/` in the master-plan workspace
-(yosys, router1-incomplete, router2, report.json, summary).
+rate. Full logs: `logs/m3-timing/` and `logs/wire-timing-split/` in
+the master-plan workspace.

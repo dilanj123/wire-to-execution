@@ -22,7 +22,7 @@ loopback against `serve-mock` (a stand-in board on 127.0.0.1).
 ./build/wire_host run --replay ../cpp/replays/canonical.w2d --transport mock
 
 # Board on the LAN: send MoldUDP64 payloads, collect decision records.
-# Pace the frames — the W1 core is slow (30.71 MHz routed on ECP5), so do
+# Pace the frames — the W1 core is slow (39.23 MHz routed on ECP5), so do
 # not blast it at line rate and call the drops a board bug.
 ./build/wire_host run --replay ../cpp/replays/canonical.w2d --transport udp \
     --host 192.168.1.50 --port 1234 --pace-us 1000 \

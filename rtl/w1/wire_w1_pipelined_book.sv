@@ -16,12 +16,12 @@
 //   S1 registered compare. The synchronous RAM output register is
 //      the primary row (the secondary row for cross-set REPLACE, with the
 //      primary row copied aside); lookup, error precedence (except the
-//      aggregate range check), the signed aggregate delta and the full
-//      prospective row image are evaluated from registered state only and
-//      registered into S1b, so the BRAM output never feeds the 48-bit
-//      aggregate adder in the same cycle.
-//   S1b aggregate add. Adds the registered delta to the forwarded or
-//      committed side total and applies the aggregate range check.
+//      aggregate range check) and the signed aggregate delta are evaluated
+//      from registered state only and registered into S1b, so the BRAM
+//      output never feeds the 48-bit aggregate adder in the same cycle.
+//   S1b aggregate add + row image. Adds the registered delta to the
+//      forwarded or committed side total, applies the aggregate range
+//      check, and builds the prospective row image in parallel.
 //   S2 validated atomic write plan. Only a fully validated plan reaches S2.
 //      On advance it writes the row/valid bits, updates both side totals
 //      and loads the commit register in the same cycle; a cross-set
@@ -159,8 +159,12 @@ module wire_w1_pipelined_book #(
     // ---- S1b: compare result + row image, aggregate add ----
     logic        s1b_valid_q, s1b_error_q, s1b_cross_q, s1b_old_way_q;
     logic [3:0]  s1b_error_code_q;
-    logic [ROW_BITS-1:0] s1b_row_q;
-    logic [1:0]  s1b_valid_bits_q;
+    logic [2:0]  s1b_kind_q;
+    logic [63:0] s1b_old_q, s1b_new_q;
+    logic [31:0] s1b_qty_q, s1b_price_q, s1b_old_price_q, s1b_new_remaining_q;
+    logic        s1b_side_q, s1b_old_side_q, s1b_free_way_q;
+    logic [ROW_BITS-1:0] s1b_candidate_row_q;
+    logic [1:0]  s1b_candidate_valid_q;
     logic signed [48:0] s1b_delta_q;
     logic        s1b_on_bid_q;
     logic [63:0] s1b_seq_q;
@@ -332,10 +336,10 @@ module wire_w1_pipelined_book #(
     end
 
     // ---- S1 compare from registered rows (aggregate add is in S1b) ----
-    logic [ROW_BITS-1:0] primary_row, candidate_row, replacement_row;
-    logic [1:0] primary_valid, candidate_valid, replacement_valid;
+    logic [ROW_BITS-1:0] primary_row, candidate_row;
+    logic [1:0] primary_valid, candidate_valid;
     logic old_found, new_found, old_side;
-    logic [31:0] old_remaining, new_remaining;
+    logic [31:0] old_remaining, new_remaining, old_price;
     integer old_way, free_way;
     logic old_way_bit, free_way_bit;
     // eval_error covers every error except ERR_AGGREGATE_RANGE (S1b).
@@ -371,18 +375,18 @@ module wire_w1_pipelined_book #(
                 free_way = way;
         end
 
-        // Clamped way bits for the row image below: on an error path the
-        // image is never written, but the indices must stay in range.
+        // Clamped way bits: on an error path the S1b row image is never
+        // written, but the indices must stay in range.
         old_way_bit = old_way == 1;
         free_way_bit = free_way == 1;
+        old_price = old_way_bit ? row_price(primary_row, 1)
+                                : row_price(primary_row, 0);
 
         eval_error = 1'b0;
         eval_error_code = ERR_EVENT_CONTRACT;
         aggregate_delta = 49'sd0;
         aggregate_on_bid = 1'b0;
         new_remaining = 32'd0;
-        replacement_row = candidate_row;
-        replacement_valid = candidate_valid;
 
         if (!s1_contract_q) begin
             eval_error = 1'b1;
@@ -442,53 +446,9 @@ module wire_w1_pipelined_book #(
             endcase
         end
 
-        // Prospective row image, built unconditionally: an error plan
-        // (including the S1b aggregate range check) writes nothing, so
-        // the image only matters when eval_error is clear, where the
-        // clamped way bits equal the real ways.
-        case (s1_kind_q)
-            3'd0: begin
-                if (!free_way_bit)
-                    replacement_row[128:0] = make_entry(
-                        s1_new_q, s1_price_q, s1_qty_q, s1_side_q);
-                else
-                    replacement_row[257:129] = make_entry(
-                        s1_new_q, s1_price_q, s1_qty_q, s1_side_q);
-                replacement_valid[free_way_bit] = 1'b1;
-            end
-            3'd1, 3'd2, 3'd3, 3'd4: begin
-                if (new_remaining == 0)
-                    replacement_valid[old_way_bit] = 1'b0;
-                else if (!old_way_bit)
-                    replacement_row[128:0] = make_entry(
-                        s1_old_q, row_price(primary_row, 0),
-                        new_remaining, old_side);
-                else
-                    replacement_row[257:129] = make_entry(
-                        s1_old_q, row_price(primary_row, 1),
-                        new_remaining, old_side);
-            end
-            3'd5: begin
-                // Same-set REPLACE reuses the vacated way (full set too);
-                // cross-set writes the destination image here and clears
-                // the old way's valid bit in the same S2 commit cycle.
-                if (!s1_cross_q) begin
-                    free_way_bit = old_way_bit;
-                    replacement_valid[old_way_bit] = 1'b0;
-                end
-                if (!free_way_bit)
-                    replacement_row[128:0] = make_entry(
-                        s1_new_q, s1_price_q, s1_qty_q, old_side);
-                else
-                    replacement_row[257:129] = make_entry(
-                        s1_new_q, s1_price_q, s1_qty_q, old_side);
-                replacement_valid[free_way_bit] = 1'b1;
-            end
-            default: begin end
-        endcase
     end
 
-    // ---- S1b aggregate add from registered delta ----
+    // ---- S1b aggregate add + row image from registered compare ----
     logic [47:0] base_bid, base_ask, next_bid_total, next_ask_total;
     logic signed [48:0] aggregate_candidate;
     logic s1b_final_error;
@@ -514,6 +474,57 @@ module wire_w1_pipelined_book #(
                 next_bid_total = aggregate_candidate[47:0];
             else
                 next_ask_total = aggregate_candidate[47:0];
+        end
+    end
+
+    logic [ROW_BITS-1:0] replacement_row;
+    logic [1:0] replacement_valid;
+    logic s1b_eff_free_way;
+
+    always_comb begin
+        // Same-set REPLACE reuses the vacated way (full set too);
+        // cross-set writes the destination image here and clears the
+        // old way's valid bit in the same S2 commit cycle.
+        s1b_eff_free_way = (s1b_kind_q == 3'd5 && !s1b_cross_q) ?
+                           s1b_old_way_q : s1b_free_way_q;
+        replacement_row = s1b_candidate_row_q;
+        replacement_valid = s1b_candidate_valid_q;
+        if (!s1b_final_error) begin
+            case (s1b_kind_q)
+                3'd0: begin
+                    if (!s1b_eff_free_way)
+                        replacement_row[128:0] = make_entry(
+                            s1b_new_q, s1b_price_q, s1b_qty_q, s1b_side_q);
+                    else
+                        replacement_row[257:129] = make_entry(
+                            s1b_new_q, s1b_price_q, s1b_qty_q, s1b_side_q);
+                    replacement_valid[s1b_eff_free_way] = 1'b1;
+                end
+                3'd1, 3'd2, 3'd3, 3'd4: begin
+                    if (s1b_new_remaining_q == 0)
+                        replacement_valid[s1b_old_way_q] = 1'b0;
+                    else if (!s1b_old_way_q)
+                        replacement_row[128:0] = make_entry(
+                            s1b_old_q, s1b_old_price_q,
+                            s1b_new_remaining_q, s1b_old_side_q);
+                    else
+                        replacement_row[257:129] = make_entry(
+                            s1b_old_q, s1b_old_price_q,
+                            s1b_new_remaining_q, s1b_old_side_q);
+                end
+                3'd5: begin
+                    if (!s1b_cross_q)
+                        replacement_valid[s1b_old_way_q] = 1'b0;
+                    if (!s1b_eff_free_way)
+                        replacement_row[128:0] = make_entry(
+                            s1b_new_q, s1b_price_q, s1b_qty_q, s1b_old_side_q);
+                    else
+                        replacement_row[257:129] = make_entry(
+                            s1b_new_q, s1b_price_q, s1b_qty_q, s1b_old_side_q);
+                    replacement_valid[s1b_eff_free_way] = 1'b1;
+                end
+                default: begin end
+            endcase
         end
     end
 
@@ -602,8 +613,8 @@ module wire_w1_pipelined_book #(
                 s2_valid_q <= 1'b1;
                 s2_error_q <= s1b_final_error;
                 s2_error_code_q <= s1b_final_error_code;
-                s2_row_q <= s1b_row_q;
-                s2_valid_bits_q <= s1b_valid_bits_q;
+                s2_row_q <= replacement_row;
+                s2_valid_bits_q <= replacement_valid;
                 s2_next_bid_q <= next_bid_total;
                 s2_next_ask_q <= next_ask_total;
                 s2_seq_q <= s1b_seq_q;
@@ -622,8 +633,18 @@ module wire_w1_pipelined_book #(
                 s1b_valid_q <= 1'b1;
                 s1b_error_q <= eval_error;
                 s1b_error_code_q <= eval_error_code;
-                s1b_row_q <= replacement_row;
-                s1b_valid_bits_q <= replacement_valid;
+                s1b_kind_q <= s1_kind_q;
+                s1b_old_q <= s1_old_q;
+                s1b_new_q <= s1_new_q;
+                s1b_qty_q <= s1_qty_q;
+                s1b_price_q <= s1_price_q;
+                s1b_old_price_q <= old_price;
+                s1b_new_remaining_q <= new_remaining;
+                s1b_side_q <= s1_side_q;
+                s1b_old_side_q <= old_side;
+                s1b_free_way_q <= free_way_bit;
+                s1b_candidate_row_q <= candidate_row;
+                s1b_candidate_valid_q <= candidate_valid;
                 s1b_delta_q <= aggregate_delta;
                 s1b_on_bid_q <= aggregate_on_bid;
                 s1b_seq_q <= s1_seq_q;
