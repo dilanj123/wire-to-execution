@@ -13,11 +13,15 @@
 //      accept; the read address is driven from registers only. A cross-set
 //      REPLACE issues two reads (primary/old set, then secondary/new set)
 //      and occupies S0 for both cycles.
-//   S1 registered compare/compute. The synchronous RAM output register is
+//   S1 registered compare. The synchronous RAM output register is
 //      the primary row (the secondary row for cross-set REPLACE, with the
-//      primary row copied aside); lookup, error precedence, aggregate
-//      arithmetic and the full prospective row image are evaluated from
-//      registered state only.
+//      primary row copied aside); lookup, error precedence (except the
+//      aggregate range check), the signed aggregate delta and the full
+//      prospective row image are evaluated from registered state only and
+//      registered into S1b, so the BRAM output never feeds the 48-bit
+//      aggregate adder in the same cycle.
+//   S1b aggregate add. Adds the registered delta to the forwarded or
+//      committed side total and applies the aggregate range check.
 //   S2 validated atomic write plan. Only a fully validated plan reaches S2.
 //      On advance it writes the row/valid bits, updates both side totals
 //      and loads the commit register in the same cycle; a cross-set
@@ -29,15 +33,15 @@
 //
 // Hazards (simplest safe choice: scoreboard stall, no forwarding of rows):
 //   - Same-set / same-reference read-after-write: S0 read issue stalls
-//     while an older event in S1 or S2 touches any set the S0 event will
+//     while an older event in S1, S1b or S2 touches any set the S0 event will
 //     read or write (primary set, plus secondary set for cross-set
 //     REPLACE). The younger event therefore always reads the row image
 //     after the older write has committed. Independent-set events sustain
 //     one accept per cycle; same-set back-to-back events take bubbles.
-//   - Aggregates: S1 evaluates against the S2 plan's next totals when S2
+//   - Aggregates: S1b evaluates against the S2 plan's next totals when S2
 //     holds a successful plan (forwarding), otherwise the committed
 //     totals, so back-to-back independent events accumulate exactly once.
-//   - Error ordering: an error plan in S2 squashes S1/S0 events accepted
+//   - Error ordering: an error plan in S2 squashes S1b/S1/S0 events accepted
 //     behind it; they never mutate state and produce no commit or second
 //     error. event_ready also deasserts while S2 holds an error plan.
 //     This matches the Python oracle, which stops at the first failure.
@@ -48,8 +52,8 @@
 //     that error code wins and no upstream error follows (as in the
 //     serial book). book_valid/recovery_required assert when the upstream
 //     fatal is first latched, before the prefix has drained.
-//   - Backpressure: a stalled commit register stalls S2, then S1, then
-//     S0 read issue, then event_ready. Nothing is dropped or reordered;
+//   - Backpressure: a stalled commit register stalls S2, then S1b, S1,
+//     then S0 read issue, then event_ready. Nothing is dropped or reordered;
 //     the risk-budget decision engine downstream therefore sees each
 //     commit exactly once, in order, and spends budget at most once.
 //   - Reset/rearm while busy flushes every stage, the commit/error
@@ -152,6 +156,17 @@ module wire_w1_pipelined_book #(
     logic [ROW_BITS-1:0] s1_primary_row_q;
     logic [1:0]  s1_primary_valid_q;
 
+    // ---- S1b: compare result + row image, aggregate add ----
+    logic        s1b_valid_q, s1b_error_q, s1b_cross_q, s1b_old_way_q;
+    logic [3:0]  s1b_error_code_q;
+    logic [ROW_BITS-1:0] s1b_row_q;
+    logic [1:0]  s1b_valid_bits_q;
+    logic signed [48:0] s1b_delta_q;
+    logic        s1b_on_bid_q;
+    logic [63:0] s1b_seq_q;
+    logic [47:0] s1b_ts_q;
+    logic [8:0]  s1b_primary_q, s1b_secondary_q;
+
     // ---- S2: validated atomic write plan (or error plan) ----
     logic        s2_valid_q, s2_error_q, s2_cross_q, s2_old_way_q;
     logic [3:0]  s2_error_code_q;
@@ -236,7 +251,8 @@ module wire_w1_pipelined_book #(
     assign debug_hash_comb = order_hash(debug_reference);
 
     // ---- Pipeline advance / hazard control (registered state only) ----
-    logic s2_advance, s2_error_commit, s1_advance, hazard_block, s0_issue;
+    logic s2_advance, s2_error_commit, s1b_advance, s1_advance;
+    logic hazard_block, s0_issue;
     logic s0_to_s1, s0_primary_issue, pipe_empty, debug_capture;
     logic [8:0] rd_addr;
 
@@ -244,11 +260,15 @@ module wire_w1_pipelined_book #(
                         (!error_valid_q || error_ready) :
                         (!commit_valid_q || commit_ready));
     assign s2_error_commit = s2_advance && s2_error_q;
-    assign s1_advance = s1_valid_q && (!s2_valid_q || s2_advance) &&
+    assign s1b_advance = s1b_valid_q && (!s2_valid_q || s2_advance) &&
+                         !s2_error_commit;
+    assign s1_advance = s1_valid_q && (!s1b_valid_q || s1b_advance) &&
                         !s2_error_commit;
     assign hazard_block = s0_valid_q &&
         ((s1_valid_q && sets_overlap(s0_primary_q, s0_cross_q, s0_secondary_q,
                                      s1_primary_q, s1_cross_q, s1_secondary_q)) ||
+         (s1b_valid_q && sets_overlap(s0_primary_q, s0_cross_q, s0_secondary_q,
+                                      s1b_primary_q, s1b_cross_q, s1b_secondary_q)) ||
          (s2_valid_q && sets_overlap(s0_primary_q, s0_cross_q, s0_secondary_q,
                                      s2_primary_q, s2_cross_q, s2_secondary_q)));
     // Any S0 read overwrites ram_rd_q, which is S1's row storage, so issue
@@ -257,7 +277,8 @@ module wire_w1_pipelined_book #(
                       (!s1_valid_q || s1_advance);
     assign s0_primary_issue = s0_issue && s0_cross_q && !s0_phase_q;
     assign s0_to_s1 = s0_issue && !s0_primary_issue;
-    assign pipe_empty = !s0_valid_q && !s1_valid_q && !s2_valid_q;
+    assign pipe_empty = !s0_valid_q && !s1_valid_q && !s1b_valid_q &&
+                        !s2_valid_q;
     assign debug_capture = pipe_empty && !rst && !rearm;
     assign rd_addr = s0_issue ? (s0_phase_q ? s0_secondary_q : s0_primary_q)
                               : debug_hash_comb;
@@ -310,16 +331,17 @@ module wire_w1_pipelined_book #(
         end
     end
 
-    // ---- S1 compare/compute from registered rows ----
+    // ---- S1 compare from registered rows (aggregate add is in S1b) ----
     logic [ROW_BITS-1:0] primary_row, candidate_row, replacement_row;
     logic [1:0] primary_valid, candidate_valid, replacement_valid;
     logic old_found, new_found, old_side;
     logic [31:0] old_remaining, new_remaining;
     integer old_way, free_way;
+    logic old_way_bit, free_way_bit;
+    // eval_error covers every error except ERR_AGGREGATE_RANGE (S1b).
     logic eval_error;
     logic [3:0] eval_error_code;
-    logic [47:0] base_bid, base_ask, next_bid_total, next_ask_total;
-    logic signed [48:0] aggregate_candidate, aggregate_delta;
+    logic signed [48:0] aggregate_delta;
     logic aggregate_on_bid;
 
     always_comb begin
@@ -349,16 +371,13 @@ module wire_w1_pipelined_book #(
                 free_way = way;
         end
 
-        // Aggregate forwarding: a successful S2 plan ahead of S1 has not
-        // yet updated the committed totals.
-        base_bid = (s2_valid_q && !s2_error_q) ? s2_next_bid_q : bid_total_q;
-        base_ask = (s2_valid_q && !s2_error_q) ? s2_next_ask_q : ask_total_q;
+        // Clamped way bits for the row image below: on an error path the
+        // image is never written, but the indices must stay in range.
+        old_way_bit = old_way == 1;
+        free_way_bit = free_way == 1;
 
         eval_error = 1'b0;
         eval_error_code = ERR_EVENT_CONTRACT;
-        next_bid_total = base_bid;
-        next_ask_total = base_ask;
-        aggregate_candidate = 49'sd0;
         aggregate_delta = 49'sd0;
         aggregate_on_bid = 1'b0;
         new_remaining = 32'd0;
@@ -423,61 +442,78 @@ module wire_w1_pipelined_book #(
             endcase
         end
 
-        if (!eval_error) begin
-            aggregate_candidate =
-                $signed({1'b0, aggregate_on_bid ? base_bid : base_ask}) +
-                aggregate_delta;
+        // Prospective row image, built unconditionally: an error plan
+        // (including the S1b aggregate range check) writes nothing, so
+        // the image only matters when eval_error is clear, where the
+        // clamped way bits equal the real ways.
+        case (s1_kind_q)
+            3'd0: begin
+                if (!free_way_bit)
+                    replacement_row[128:0] = make_entry(
+                        s1_new_q, s1_price_q, s1_qty_q, s1_side_q);
+                else
+                    replacement_row[257:129] = make_entry(
+                        s1_new_q, s1_price_q, s1_qty_q, s1_side_q);
+                replacement_valid[free_way_bit] = 1'b1;
+            end
+            3'd1, 3'd2, 3'd3, 3'd4: begin
+                if (new_remaining == 0)
+                    replacement_valid[old_way_bit] = 1'b0;
+                else if (!old_way_bit)
+                    replacement_row[128:0] = make_entry(
+                        s1_old_q, row_price(primary_row, 0),
+                        new_remaining, old_side);
+                else
+                    replacement_row[257:129] = make_entry(
+                        s1_old_q, row_price(primary_row, 1),
+                        new_remaining, old_side);
+            end
+            3'd5: begin
+                // Same-set REPLACE reuses the vacated way (full set too);
+                // cross-set writes the destination image here and clears
+                // the old way's valid bit in the same S2 commit cycle.
+                if (!s1_cross_q) begin
+                    free_way_bit = old_way_bit;
+                    replacement_valid[old_way_bit] = 1'b0;
+                end
+                if (!free_way_bit)
+                    replacement_row[128:0] = make_entry(
+                        s1_new_q, s1_price_q, s1_qty_q, old_side);
+                else
+                    replacement_row[257:129] = make_entry(
+                        s1_new_q, s1_price_q, s1_qty_q, old_side);
+                replacement_valid[free_way_bit] = 1'b1;
+            end
+            default: begin end
+        endcase
+    end
+
+    // ---- S1b aggregate add from registered delta ----
+    logic [47:0] base_bid, base_ask, next_bid_total, next_ask_total;
+    logic signed [48:0] aggregate_candidate;
+    logic s1b_final_error;
+    logic [3:0] s1b_final_error_code;
+
+    always_comb begin
+        // Aggregate forwarding: a successful S2 plan ahead of S1b has not
+        // yet updated the committed totals.
+        base_bid = (s2_valid_q && !s2_error_q) ? s2_next_bid_q : bid_total_q;
+        base_ask = (s2_valid_q && !s2_error_q) ? s2_next_ask_q : ask_total_q;
+        aggregate_candidate =
+            $signed({1'b0, s1b_on_bid_q ? base_bid : base_ask}) + s1b_delta_q;
+        s1b_final_error = s1b_error_q;
+        s1b_final_error_code = s1b_error_code_q;
+        next_bid_total = base_bid;
+        next_ask_total = base_ask;
+        if (!s1b_error_q) begin
             if (aggregate_candidate < 0 ||
                 aggregate_candidate > 49'sh0FFFFFFFFFFFF) begin
-                eval_error = 1'b1;
-                eval_error_code = ERR_AGGREGATE_RANGE;
-            end else if (aggregate_on_bid)
+                s1b_final_error = 1'b1;
+                s1b_final_error_code = ERR_AGGREGATE_RANGE;
+            end else if (s1b_on_bid_q)
                 next_bid_total = aggregate_candidate[47:0];
             else
                 next_ask_total = aggregate_candidate[47:0];
-        end
-
-        if (!eval_error) begin
-            case (s1_kind_q)
-                3'd0: begin
-                    if (free_way == 0)
-                        replacement_row[128:0] = make_entry(
-                            s1_new_q, s1_price_q, s1_qty_q, s1_side_q);
-                    else
-                        replacement_row[257:129] = make_entry(
-                            s1_new_q, s1_price_q, s1_qty_q, s1_side_q);
-                    replacement_valid[free_way] = 1'b1;
-                end
-                3'd1, 3'd2, 3'd3, 3'd4: begin
-                    if (new_remaining == 0)
-                        replacement_valid[old_way] = 1'b0;
-                    else if (old_way == 0)
-                        replacement_row[128:0] = make_entry(
-                            s1_old_q, row_price(primary_row, 0),
-                            new_remaining, old_side);
-                    else
-                        replacement_row[257:129] = make_entry(
-                            s1_old_q, row_price(primary_row, 1),
-                            new_remaining, old_side);
-                end
-                3'd5: begin
-                    if (!s1_cross_q)
-                        free_way = old_way;  // reuse vacated way (full set too)
-                    // Same-set: removal and insertion in one row image.
-                    // Cross-set: destination row image here; the old way's
-                    // valid bit is cleared in the same S2 commit cycle.
-                    if (!s1_cross_q)
-                        replacement_valid[old_way] = 1'b0;
-                    if (free_way == 0)
-                        replacement_row[128:0] = make_entry(
-                            s1_new_q, s1_price_q, s1_qty_q, old_side);
-                    else
-                        replacement_row[257:129] = make_entry(
-                            s1_new_q, s1_price_q, s1_qty_q, old_side);
-                    replacement_valid[free_way] = 1'b1;
-                end
-                default: begin end
-            endcase
         end
     end
 
@@ -490,6 +526,7 @@ module wire_w1_pipelined_book #(
             s0_valid_q <= 1'b0;
             s0_phase_q <= 1'b0;
             s1_valid_q <= 1'b0;
+            s1b_valid_q <= 1'b0;
             s2_valid_q <= 1'b0;
             s2_error_q <= 1'b0;
             bid_total_q <= 48'd0;
@@ -560,24 +597,44 @@ module wire_w1_pipelined_book #(
                 end
             end
 
-            // S1 -> S2: register the validated plan (or error plan).
-            if (s1_advance) begin
+            // S1b -> S2: register the validated plan (or error plan).
+            if (s1b_advance) begin
                 s2_valid_q <= 1'b1;
-                s2_error_q <= eval_error;
-                s2_error_code_q <= eval_error_code;
-                s2_row_q <= replacement_row;
-                s2_valid_bits_q <= replacement_valid;
+                s2_error_q <= s1b_final_error;
+                s2_error_code_q <= s1b_final_error_code;
+                s2_row_q <= s1b_row_q;
+                s2_valid_bits_q <= s1b_valid_bits_q;
                 s2_next_bid_q <= next_bid_total;
                 s2_next_ask_q <= next_ask_total;
-                s2_seq_q <= s1_seq_q;
-                s2_ts_q <= s1_ts_q;
-                s2_primary_q <= s1_primary_q;
-                s2_secondary_q <= s1_secondary_q;
-                s2_cross_q <= s1_cross_q;
-                s2_old_way_q <= old_way[0];
+                s2_seq_q <= s1b_seq_q;
+                s2_ts_q <= s1b_ts_q;
+                s2_primary_q <= s1b_primary_q;
+                s2_secondary_q <= s1b_secondary_q;
+                s2_cross_q <= s1b_cross_q;
+                s2_old_way_q <= s1b_old_way_q;
+                s1b_valid_q <= 1'b0;
+            end else if (s2_error_commit) begin
+                s1b_valid_q <= 1'b0; // squash younger event behind the error
+            end
+
+            // S1 -> S1b: register the compare result and row image.
+            if (s1_advance) begin
+                s1b_valid_q <= 1'b1;
+                s1b_error_q <= eval_error;
+                s1b_error_code_q <= eval_error_code;
+                s1b_row_q <= replacement_row;
+                s1b_valid_bits_q <= replacement_valid;
+                s1b_delta_q <= aggregate_delta;
+                s1b_on_bid_q <= aggregate_on_bid;
+                s1b_seq_q <= s1_seq_q;
+                s1b_ts_q <= s1_ts_q;
+                s1b_primary_q <= s1_primary_q;
+                s1b_secondary_q <= s1_secondary_q;
+                s1b_cross_q <= s1_cross_q;
+                s1b_old_way_q <= old_way_bit;
                 s1_valid_q <= 1'b0;
             end else if (s2_error_commit) begin
-                s1_valid_q <= 1'b0; // squash younger event behind the error
+                s1_valid_q <= 1'b0; // squash
             end
 
             // S0 -> S1 (row data arrives via ram_rd_q / rd_valid_q).
